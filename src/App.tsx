@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-import React, { useState, useEffect, useCallback, useRef } from 'react';
+import React, { useState, useEffect, useCallback, useMemo, useRef } from 'react';
 import { GameCanvas, GameHUDState } from './game/GameCanvas.tsx';
 import { HUD } from './components/HUD.tsx';
 import {
@@ -12,6 +12,13 @@ import {
   STAGES,
   getUpgradeCost,
 } from './game/rules.ts';
+import {
+  DailyChallenge,
+  DailyChallengeStorage,
+  evaluateDailyChallenge,
+  loadOrCreateDailyChallenge,
+  saveDailyChallengeState,
+} from './game/dailyChallenge.ts';
 import { soundManager } from './game/audio.ts';
 
 const UPGRADES_STORAGE_KEY = 'frostplow_upgrades';
@@ -20,6 +27,7 @@ const COINS_STORAGE_KEY = 'frostplow_coins';
 export default function App() {
   const [gameState, setGameState] = useState<'title' | 'playing' | 'paused' | 'victory'>('title');
   const [stageIndex, setStageIndex] = useState<number>(0);
+  const [runId, setRunId] = useState<number>(0);
   const [coins, setCoins] = useState<number>(() => {
     try {
       const saved = localStorage.getItem(COINS_STORAGE_KEY);
@@ -38,6 +46,12 @@ export default function App() {
     }
   });
 
+  const initialDaily = useMemo(() => loadOrCreateDailyChallenge(), []);
+  const [dailyChallenge] = useState<DailyChallenge>(initialDaily.challenge);
+  const [dailyChallengeState, setDailyChallengeState] = useState<DailyChallengeStorage>(initialDaily.state);
+  const dailyCompletedRef = useRef<boolean>(initialDaily.state.completed);
+  const [dailyRewardToast, setDailyRewardToast] = useState<{ title: string; rewardCoins: number } | null>(null);
+
   const [virtualInput, setVirtualInput] = useState<{ throttle: number; steer: number; boost: boolean }>({
     throttle: 0,
     steer: 0,
@@ -50,6 +64,7 @@ export default function App() {
     totalClearable: 1,
     currentStreak: 0,
     comboMultiplier: 1.0,
+    maxComboReached: 1.0,
     comboTierName: 'CRUISING',
     comboTimeLeft: 0,
     speedMps: 0,
@@ -97,6 +112,83 @@ export default function App() {
     }
   }, [upgrades]);
 
+  // Auto-hide Daily Challenge completion toast
+  useEffect(() => {
+    if (!dailyRewardToast) return;
+    const timer = window.setTimeout(() => setDailyRewardToast(null), 4500);
+    return () => window.clearTimeout(timer);
+  }, [dailyRewardToast]);
+
+  const checkDailyCompletion = useCallback(
+    (snapshot: Pick<GameHUDState, 'clearedPercent' | 'timeElapsed' | 'maxComboReached' | 'buriedFoundCount' | 'snowCoins'>) => {
+      if (dailyCompletedRef.current) return;
+
+      const evalResult = evaluateDailyChallenge(
+        dailyChallenge,
+        {
+          clearedPercent: snapshot.clearedPercent,
+          timeElapsed: snapshot.timeElapsed,
+          maxComboReached: snapshot.maxComboReached,
+          buriedFoundCount: snapshot.buriedFoundCount,
+          runCoinsEarned: snapshot.snowCoins,
+        },
+        false
+      );
+
+      if (evalResult.isCompleted) {
+        dailyCompletedRef.current = true;
+        const completedState: DailyChallengeStorage = {
+          ...dailyChallengeState,
+          completed: true,
+          completedAt: new Date().toISOString(),
+        };
+        setDailyChallengeState(completedState);
+        saveDailyChallengeState(completedState);
+        setCoins((c) => c + dailyChallenge.rewardCoins);
+        soundManager.playTreasureFound();
+        setDailyRewardToast({
+          title: dailyChallenge.title,
+          rewardCoins: dailyChallenge.rewardCoins,
+        });
+      }
+    },
+    [dailyChallenge, dailyChallengeState]
+  );
+
+  const handleUpdateHUD = useCallback((update: Partial<GameHUDState>) => {
+    setHudState((prev) => ({ ...prev, ...update }));
+  }, []);
+
+  useEffect(() => {
+    if (gameState === 'playing') {
+      checkDailyCompletion(hudState);
+    }
+  }, [gameState, hudState, checkDailyCompletion]);
+
+  const dailyEvaluation = useMemo(
+    () =>
+      evaluateDailyChallenge(
+        dailyChallenge,
+        {
+          clearedPercent: hudState.clearedPercent,
+          timeElapsed: hudState.timeElapsed,
+          maxComboReached: hudState.maxComboReached,
+          buriedFoundCount: hudState.buriedFoundCount,
+          runCoinsEarned: hudState.snowCoins,
+        },
+        dailyChallengeState.completed
+      ),
+    [
+      dailyChallenge,
+      dailyChallengeState.completed,
+      hudState.clearedPercent,
+      hudState.timeElapsed,
+      hudState.maxComboReached,
+      hudState.buriedFoundCount,
+      hudState.snowCoins,
+    ]
+  );
+
   const handleStartGame = useCallback(() => {
     soundManager.init();
     soundManager.resume();
@@ -113,13 +205,13 @@ export default function App() {
   }, []);
 
   const handleRestartStage = useCallback(() => {
-    // Re-mount canvas for current stage
-    setStageIndex((prev) => prev);
+    setRunId((r) => r + 1);
     setGameState('playing');
   }, []);
 
   const handleSelectStage = useCallback((idx: number) => {
     setStageIndex(idx);
+    setRunId((r) => r + 1);
     setHudState((prev) => ({ ...prev, stage: STAGES[idx] || STAGES[0] }));
   }, []);
 
@@ -143,13 +235,17 @@ export default function App() {
     setHudState((prev) => ({ ...prev, isMuted }));
   }, []);
 
-  const handleVictory = useCallback((summary: GameHUDState) => {
-    setGameState('victory');
-    setHudState(summary);
-    if (summary.scoreBreakdown) {
-      setCoins((c) => c + summary.scoreBreakdown!.totalCoins);
-    }
-  }, []);
+  const handleVictory = useCallback(
+    (summary: GameHUDState) => {
+      setGameState('victory');
+      setHudState(summary);
+      checkDailyCompletion(summary);
+      if (summary.scoreBreakdown) {
+        setCoins((c) => c + summary.scoreBreakdown!.totalCoins);
+      }
+    },
+    [checkDailyCompletion]
+  );
 
   const handleCoinsEarned = useCallback((amount: number) => {
     setCoins((c) => c + amount);
@@ -186,8 +282,9 @@ export default function App() {
       <GameCanvas
         gameState={gameState}
         stageIndex={stageIndex}
+        runId={runId}
         upgrades={upgrades}
-        onUpdateHUD={(update) => setHudState((prev) => ({ ...prev, ...update }))}
+        onUpdateHUD={handleUpdateHUD}
         onVictory={handleVictory}
         onCoinsEarned={handleCoinsEarned}
         virtualInput={virtualInput}
@@ -198,6 +295,10 @@ export default function App() {
         hudState={{ ...hudState, gameState }}
         upgrades={upgrades}
         coins={coins}
+        dailyChallenge={dailyChallenge}
+        dailyCompleted={dailyChallengeState.completed}
+        dailyEvaluation={dailyEvaluation}
+        dailyRewardToast={dailyRewardToast}
         onStartGame={handleStartGame}
         onResumeGame={handleResumeGame}
         onPauseGame={handlePauseGame}

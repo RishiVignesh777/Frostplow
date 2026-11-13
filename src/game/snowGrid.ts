@@ -249,8 +249,8 @@ export class SnowGrid {
         for (let dz = -saltGridRadius; dz <= saltGridRadius; dz++) {
           for (let dx = -saltGridRadius; dx <= saltGridRadius; dx++) {
             if (dx * dx + dz * dz <= saltGridRadius * saltGridRadius) {
-              const sgx = centerGrid.gx + dx;
-              const sgz = centerGrid.gz + dz;
+              const sgx: number = centerGrid.gx + dx;
+              const sgz: number = centerGrid.gz + dz;
               if (sgx >= 0 && sgx < this.resolution && sgz >= 0 && sgz < this.resolution) {
                 const sIdx = sgz * this.resolution + sgx;
                 if (this.isRoadCell[sIdx] === 1 && this.snowDepths[sIdx] > 0.05) {

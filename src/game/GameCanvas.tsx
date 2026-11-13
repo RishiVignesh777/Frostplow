@@ -26,6 +26,7 @@ export interface GameHUDState {
   totalClearable: number;
   currentStreak: number;
   comboMultiplier: number;
+  maxComboReached: number;
   comboTierName: string;
   comboTimeLeft: number;
   speedMps: number;
@@ -48,6 +49,7 @@ export interface GameHUDState {
 interface GameCanvasProps {
   gameState: 'title' | 'playing' | 'paused' | 'victory';
   stageIndex: number;
+  runId?: number;
   upgrades: PlayerUpgrades;
   onUpdateHUD: (state: Partial<GameHUDState>) => void;
   onVictory: (summary: GameHUDState) => void;
@@ -62,6 +64,7 @@ const _desiredCamPos = new THREE.Vector3();
 export const GameCanvas: React.FC<GameCanvasProps> = ({
   gameState,
   stageIndex,
+  runId = 0,
   upgrades,
   onUpdateHUD,
   onVictory,
@@ -202,8 +205,30 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
       currentStage.strandedSnowmenCount
     );
 
+    stateRef.current.comboStreak = 0;
+    stateRef.current.comboTimer = 0;
+    stateRef.current.maxComboReached = 1.0;
+    stateRef.current.timeElapsed = 0;
+    stateRef.current.snowCoins = 0;
     stateRef.current.totalBuriedCount = snowGrid.buriedItems.length;
     stateRef.current.buriedFoundCount = 0;
+
+    onUpdateHUD({
+      clearedPercent: 0,
+      totalClearable: snowGrid.totalClearableCells,
+      currentStreak: 0,
+      comboMultiplier: 1.0,
+      maxComboReached: 1.0,
+      comboTierName: 'CRUISING',
+      comboTimeLeft: 0,
+      speedMps: 0,
+      boostPercent: 100,
+      snowCoins: 0,
+      stage: currentStage,
+      buriedFoundCount: 0,
+      totalBuriedCount: snowGrid.buriedItems.length,
+      timeElapsed: 0,
+    });
 
     const groundGeo = new THREE.PlaneGeometry(mapSize * 2, mapSize * 2);
     groundGeo.rotateX(-Math.PI / 2);
@@ -287,20 +312,28 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
     renderer.compile(scene, camera);
 
     // 5. Game Loop
-    let animationFrameId: number;
+    let animationFrameId = 0;
+    let headlessTimerId = 0;
+    let isDisposed = false;
     let lastTime = performance.now();
-    let lastRenderTime = 0;
     let hudThrottleTimer = 0;
     let titleCameraAngle = 0;
 
-    const gameLoop = (now: number) => {
-      animationFrameId = requestAnimationFrame(gameLoop);
-
-      // In headless software WebGL, cap loop to ~20fps to prevent CPU saturation
-      if (isHeadless && now - lastRenderTime < 50) {
-        return;
+    const scheduleNextFrame = () => {
+      if (isDisposed) return;
+      if (isHeadless) {
+        headlessTimerId = window.setTimeout(() => {
+          if (!isDisposed) {
+            animationFrameId = requestAnimationFrame(gameLoop);
+          }
+        }, 150);
+      } else {
+        animationFrameId = requestAnimationFrame(gameLoop);
       }
-      lastRenderTime = now;
+    };
+
+    const gameLoop = (now: number) => {
+      if (isDisposed) return;
 
       const rawDt = (now - lastTime) / 1000;
       lastTime = now;
@@ -321,12 +354,14 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         village.update(dt);
         particles.update(dt, camera.position);
         renderer.render(scene, camera);
+        scheduleNextFrame();
         return;
       }
 
       if (currentState === 'paused' || currentState === 'victory') {
         // Paused state: keep rendering static view
         renderer.render(scene, camera);
+        scheduleNextFrame();
         return;
       }
 
@@ -500,6 +535,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
           totalClearable: snowGrid.totalClearableCells,
           currentStreak: stateRef.current.comboStreak,
           comboMultiplier: currentCombo.multiplier,
+          maxComboReached: stateRef.current.maxComboReached,
           comboTierName: currentCombo.tierName,
           comboTimeLeft: stateRef.current.comboTimer,
           speedMps: Math.abs(vehicle.currentSpeed),
@@ -523,6 +559,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
           totalClearable: snowGrid.totalClearableCells,
           currentStreak: stateRef.current.comboStreak,
           comboMultiplier: currentCombo.multiplier,
+          maxComboReached: stateRef.current.maxComboReached,
           comboTierName: currentCombo.tierName,
           comboTimeLeft: stateRef.current.comboTimer,
           speedMps: Math.abs(vehicle.currentSpeed),
@@ -537,12 +574,15 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
 
       // Render 3D Frame
       renderer.render(scene, camera);
+      scheduleNextFrame();
     };
 
     animationFrameId = requestAnimationFrame(gameLoop);
 
     return () => {
+      isDisposed = true;
       cancelAnimationFrame(animationFrameId);
+      if (headlessTimerId) window.clearTimeout(headlessTimerId);
       window.removeEventListener('keydown', handleKeyDown);
       window.removeEventListener('keyup', handleKeyUp);
       window.removeEventListener('blur', handleBlur);
@@ -555,7 +595,7 @@ export const GameCanvas: React.FC<GameCanvasProps> = ({
         container.removeChild(renderer.domElement);
       }
     };
-  }, [stageIndex]);
+  }, [stageIndex, runId]);
 
   return (
     <div
